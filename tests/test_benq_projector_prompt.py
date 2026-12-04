@@ -7,9 +7,11 @@ a serial port, and detects it on a network connection.
 The detection tests use a simulated projector, the default tests don't need a projector.
 """
 
+import asyncio
+
 import pytest
 
-from benqprojector import BenQProjectorSerial, BenQProjectorTelnet
+from benqprojector import BenQProjector, BenQProjectorSerial, BenQProjectorTelnet
 
 from .simulation import SimulatedProjector
 
@@ -65,6 +67,42 @@ async def test_detect_no_prompt(
 
     assert await projector._detect_prompt() is False
     assert projector_simulation.received == b"\r"
+
+
+@network
+# Answers take as long as through a bridge
+@pytest.mark.simulated_projector(prompt=True, delay=0.03)
+async def test_connect_at_prompt(
+    projector: BenQProjectorSerial,
+    projector_simulation: SimulatedProjector,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A projector that already gave its prompt answers the empty line with an error.
+
+    The TK710 does, and through a serial to network bridge the error comes a moment after the
+    line break. The error isn't taken for the answer to the next command.
+    """
+    handle_line = projector_simulation._handle_line
+    at_prompt = True
+
+    def handle_line_at_prompt(line: str) -> None:
+        nonlocal at_prompt
+        if line or not at_prompt:
+            handle_line(line)
+            return
+        at_prompt = False
+        projector_simulation._endpoint.write(b"\r\n")
+        asyncio.get_running_loop().call_later(
+            0.02, projector_simulation._endpoint.write, b"*Illegal format#\r\n"
+        )
+
+    monkeypatch.setattr(projector_simulation, "_handle_line", handle_line_at_prompt)
+
+    assert await projector.connect()
+
+    assert projector.power_status == BenQProjector.POWERSTATUS_ON
+    # The error isn't a prompt, as before
+    assert projector.has_prompt is False
 
 
 @network
