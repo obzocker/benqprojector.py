@@ -134,6 +134,8 @@ class _NetworkEndpoint(_Endpoint):
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()
         self.url = ""
+        # What a bridge passes on to the next connection
+        self.left_over = b""
 
     async def async_start(self) -> None:
         self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
@@ -144,6 +146,10 @@ class _NetworkEndpoint(_Endpoint):
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         self._writers.add(writer)
+        if self.left_over:
+            # Like a bridge, which passes it on a moment after the connection opened
+            asyncio.get_running_loop().call_later(0.04, writer.write, self.left_over)
+            self.left_over = b""
         try:
             while data := await reader.read(4096):
                 self.receive(data)
@@ -395,6 +401,14 @@ class SimulatedProjector:
     def set(self, command: str, value: str) -> None:
         """Changes a value on the projector, like the remote does."""
         self._values[command.lower()] = value
+
+    def leave_for_next_connection(self, data: bytes) -> None:
+        """What a serial to network bridge passes on to the next connection.
+
+        Like the rest of an answer to a command that was cut off when the connection closed.
+        """
+        assert isinstance(self._endpoint, _NetworkEndpoint)
+        self._endpoint.left_over = data
 
     def unplug(self) -> None:
         """Pulls the cable: the connection stays open, but nothing gets through."""
