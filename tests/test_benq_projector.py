@@ -23,6 +23,7 @@ from benqprojector import (
     BenQProjector,
     BenQProjectorSerial,
     BenQUnsupportedItemError,
+    benqconnection,
 )
 
 from .conftest import RestoreSettings
@@ -299,3 +300,30 @@ async def test_cable_pulled(
 
     projector_simulation.plug()
     assert await projector.send_command("pow") == "on"
+
+
+async def test_concurrent_commands_open_one_connection(
+    projector: BenQProjectorSerial,
+    projector_simulation: SimulatedProjector,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commands that find the connection closed at the same time open it once.
+
+    A serial to network bridge can accept a single client, so a second connection would fail.
+    """
+    assert await projector.connect()
+    await projector.connection.close()
+
+    opened = 0
+    open_serial_connection = benqconnection.serialx.open_serial_connection
+
+    async def count_open(**kwargs):
+        nonlocal opened
+        opened += 1
+        return await open_serial_connection(**kwargs)
+
+    monkeypatch.setattr(benqconnection.serialx, "open_serial_connection", count_open)
+
+    await asyncio.gather(projector.send_command("pow"), projector.send_command("pow"))
+
+    assert opened == 1

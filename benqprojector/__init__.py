@@ -159,6 +159,7 @@ class BenQProjector(ABC):
             self._interactive = True
 
         self._connection_lock = asyncio.Lock()
+        self._open_lock = asyncio.Lock()
         self._listeners = []
         self._listener_commands = []
         self.projector_config_all = {}
@@ -207,10 +208,13 @@ class BenQProjector(ABC):
         return self.projector_config_all.get(key)
 
     async def _connect(self) -> bool:
-        if not self.connected():
-            logger.info("Connecting to %s", self.connection)
-            if await self.connection.open():
-                logger.debug("Connected to %s", self.connection)
+        # A serial to network bridge can accept a single client, so a poll and a command
+        # that both find the connection closed must not both open it
+        async with self._open_lock:
+            if not self.connected():
+                logger.info("Connecting to %s", self.connection)
+                if await self.connection.open():
+                    logger.debug("Connected to %s", self.connection)
 
         return self.connected()
 
