@@ -83,6 +83,8 @@ class BenQProjector(ABC):
     _listeners: list[Callable[[str, Any], Any]]
     _listener_commands: list[str]
     _interval: float | None = None
+    # The values of the last poll, to forward only the values that changed
+    _polled_values: dict[str, Any]
 
     model: str | None = None
     _mac: str | None = None
@@ -161,6 +163,7 @@ class BenQProjector(ABC):
         self._connection_lock = asyncio.Lock()
         self._open_lock = asyncio.Lock()
         self._listeners = []
+        self._polled_values = {}
         self._listener_commands = []
         self.projector_config_all = {}
 
@@ -443,7 +446,7 @@ class BenQProjector(ABC):
     async def _read_coroutine(self) -> None:
         """Reads the current status of the projector in a loop."""
         assert self._interval is not None
-        previous_data: dict[str, Any] = {}
+        previous_data = self._polled_values = {}
 
         try:
             while True:
@@ -764,6 +767,10 @@ class BenQProjector(ABC):
             await self.connection.close()
         except BenQProjectorError:
             pass
+
+        if action != "?" and response is not None:
+            # The projector may not keep the change, the next poll reports its value
+            self._polled_values.pop(command.lower(), None)
 
         return response
 

@@ -327,3 +327,33 @@ async def test_concurrent_commands_open_one_connection(
     await asyncio.gather(projector.send_command("pow"), projector.send_command("pow"))
 
     assert opened == 1
+
+
+# Polling
+
+
+async def test_poll_after_change(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """After a change the next poll reports the value of the projector.
+
+    Also when that is the value from before the change, because the projector didn't keep
+    the change or the remote changed it back.
+    """
+    changes: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+    assert await projector.connect(interval=0.05)
+    projector.add_listener(
+        lambda command, value: changes.put_nowait((command, value)), "bri"
+    )
+
+    async def next_brightness() -> str:
+        while (change := await changes.get())[0] != "bri":
+            pass
+        return change[1]
+
+    assert await asyncio.wait_for(next_brightness(), 2) == "0"
+
+    assert await projector.send_command("BRI", "+") == "+"
+    projector_simulation.set("bri", "0")
+
+    assert await asyncio.wait_for(next_brightness(), 2) == "0"
