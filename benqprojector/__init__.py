@@ -556,7 +556,16 @@ class BenQProjector(ABC):
         """
         logger.debug("Detecting prompt")
         await self.connection.write(b"\r")
-        response = await self.connection.read(10)
+        # Read the whole answer, or what comes after its first part would be taken for the
+        # answer to the next command
+        response = b""
+        deadline = time.monotonic() + 1
+        while (
+            len(response) < 100
+            and time.monotonic() < deadline
+            and (data := await self.connection.read(10))
+        ):
+            response += data
         response = response.strip(WHITESPACE.encode())
         if response == b">":
             logger.debug("Prompt detected")
