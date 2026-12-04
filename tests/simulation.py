@@ -392,6 +392,10 @@ class SimulatedProjector:
         """The value of a command on the projector, as it sends it."""
         return self._values.get(command.lower())
 
+    def set(self, command: str, value: str) -> None:
+        """Changes a value on the projector, like the remote does."""
+        self._values[command.lower()] = value
+
     def unplug(self) -> None:
         """Pulls the cable: the connection stays open, but nothing gets through."""
         self._endpoint.plugged = False
