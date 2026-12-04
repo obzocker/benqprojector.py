@@ -462,3 +462,57 @@ async def test_reconnect_while_command_waits(
     projector._connection_lock.release()
 
     assert await asyncio.gather(waiting, reconnecting) == ["on", "hdmi"]
+
+
+async def test_disconnect_while_opening(
+    projector: BenQProjectorSerial,
+    projector_simulation: SimulatedProjector,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A command that opens the connection while the projector disconnects leaves it closed.
+
+    A serial to network bridge can accept a single client, so a connection left open would
+    keep the next connection out.
+    """
+    assert await projector.connect()
+    await projector.connection.close()
+
+    opening = asyncio.Event()
+    release = asyncio.Event()
+    open_connection = projector.connection.open
+
+    async def slow_open() -> bool:
+        opening.set()
+        await release.wait()
+        return await open_connection()
+
+    monkeypatch.setattr(projector.connection, "open", slow_open)
+
+    command = asyncio.create_task(projector.send_command("pow"))
+    await opening.wait()
+    disconnect = asyncio.create_task(projector.disconnect())
+    await asyncio.sleep(0.01)
+    release.set()
+
+    assert await disconnect
+    await command
+    assert not projector.connected()
+    assert await projector.send_command("pow") is None
+    assert await projector.send_raw_command("*pow=?#") is None
+
+
+async def test_connection_lost_while_waiting(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """A command that waits for the connection while it is lost returns None."""
+    assert await projector.connect()
+    await projector._connection_lock.acquire()
+    commands = asyncio.gather(
+        projector.send_command("pow"), projector.send_raw_command("*pow=?#")
+    )
+    await asyncio.sleep(0.01)
+
+    await projector.connection.close()
+    projector._connection_lock.release()
+
+    assert await commands == [None, None]

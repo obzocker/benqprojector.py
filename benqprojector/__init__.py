@@ -85,6 +85,8 @@ class BenQProjector(ABC):
     _interval: float | None = None
     # Set when the connection opened, until what the projector still sent is discarded
     _left_over_input = False
+    # Set by disconnect(), so a running command doesn't open the connection again
+    _closed = False
     # The values of the last poll, to forward only the values that changed
     _polled_values: dict[str, Any]
 
@@ -216,6 +218,8 @@ class BenQProjector(ABC):
         # A serial to network bridge can accept a single client, so a poll and a command
         # that both find the connection closed must not both open it
         async with self._open_lock:
+            if self._closed:
+                return False
             if not self.connected():
                 logger.info("Connecting to %s", self.connection)
                 if await self.connection.open():
@@ -242,6 +246,7 @@ class BenQProjector(ABC):
         """Connect to the BenQ projector."""
         assert interval is None or interval > 0
 
+        self._closed = False
         try:
             if not await self._connect():
                 return False
@@ -371,8 +376,11 @@ class BenQProjector(ABC):
         # read coroutine would reconnect after the disconnect was requested.
         await self._cancel_read()
 
-        if self.connected():
-            await self._disconnect()
+        # Wait for a command that is opening or using the connection
+        async with self._open_lock, self._connection_lock:
+            self._closed = True
+            if self.connected():
+                await self._disconnect()
 
         return not self.connected()
 
@@ -531,6 +539,10 @@ class BenQProjector(ABC):
             raise BenQTooBusyError(command) from ex
 
         try:
+            if not self.connected():
+                logger.error("Connection not available")
+                return None
+
             await self._discard_left_over_input()
             await self._send_raw_command(command.raw_command)
 
@@ -849,6 +861,10 @@ class BenQProjector(ABC):
         raw_response = None
 
         try:
+            if not self.connected():
+                logger.error("Connection not available")
+                return None
+
             await self._discard_left_over_input()
             await self._send_raw_command(command.raw_command)
 
