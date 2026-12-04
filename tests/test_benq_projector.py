@@ -14,6 +14,7 @@ Created on 27 Nov 2022
 
 import asyncio
 from collections.abc import AsyncIterator
+import time
 
 import pytest
 
@@ -357,3 +358,107 @@ async def test_poll_after_change(
     projector_simulation.set("bri", "0")
 
     assert await asyncio.wait_for(next_brightness(), 2) == "0"
+
+
+@pytest.mark.parametrize("url", ["network"], indirect=True)
+# Answers take longer than the rest of the earlier answer, which the bridge passes on 40 ms
+# after the connection opened
+@pytest.mark.simulated_projector(prompt=True, delay=0.06)
+async def test_reconnect_after_cut_off_command(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """The rest of an answer that a bridge passes on to a new connection is discarded."""
+    assert await projector.connect()
+    await projector.connection.close()
+    projector_simulation.leave_for_next_connection(b"ON#\r\n")
+
+    assert await projector.send_command("pow") == "on"
+
+
+@pytest.mark.parametrize("url", ["network"], indirect=True)
+@pytest.mark.simulated_projector(prompt=True, delay=0.06)
+async def test_cancelled_discard(
+    projector: BenQProjectorSerial,
+    projector_simulation: SimulatedProjector,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the first command after a reconnect is cancelled, the next one discards."""
+    assert await projector.connect()
+    await projector.connection.close()
+    projector_simulation.leave_for_next_connection(b"*POW=OFF#\r\n")
+
+    reading = asyncio.Event()
+    read = projector.connection.read
+
+    async def signalling_read(size: int = 1) -> bytes:
+        reading.set()
+        return await read(size)
+
+    monkeypatch.setattr(projector.connection, "read", signalling_read)
+    cancelled = asyncio.create_task(projector.send_command("pow"))
+    await asyncio.wait_for(reading.wait(), 2)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    assert await projector.send_command("pow") == "on"
+
+
+@pytest.mark.parametrize("url", ["network"], indirect=True)
+@pytest.mark.simulated_projector(prompt=True, delay=0.06)
+async def test_connect_after_cut_off_command(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """connect() discards what a bridge passes on before detecting the prompt."""
+    projector_simulation.leave_for_next_connection(b"ON#\r\n")
+
+    assert await projector.connect()
+
+    assert projector.has_prompt is True
+
+
+@pytest.mark.simulated_projector(
+    raw_responses={"*sour=?#": b"*POW=ON#\r\n>*sour=?#\r\n*SOUR=HDMI#\r\n"}
+)
+async def test_response_of_other_command(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """A late response to another command is skipped."""
+    assert await projector.connect()
+
+    assert await projector.send_command("sour") == "hdmi"
+
+
+@pytest.mark.simulated_projector(delay=0.4, raw_responses={"*sour=?#": b"*POW=ON#\r\n"})
+async def test_response_of_other_command_then_silence(
+    projector: BenQProjectorSerial,
+    projector_simulation: SimulatedProjector,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late response to another command doesn't extend the response timeout."""
+    assert await projector.connect()
+    monkeypatch.setattr(benqprojector, "_RESPONSE_TIMEOUT", 0.5)
+
+    start = time.monotonic()
+    assert await projector.send_command("sour") is None
+    assert time.monotonic() - start < 0.75
+
+
+@pytest.mark.parametrize("url", ["network"], indirect=True)
+@pytest.mark.simulated_projector(prompt=True, delay=0.06)
+async def test_reconnect_while_command_waits(
+    projector: BenQProjectorSerial, projector_simulation: SimulatedProjector
+) -> None:
+    """A command waiting while another one reconnects doesn't read with the discarding."""
+    assert await projector.connect()
+    await projector._connection_lock.acquire()
+    waiting = asyncio.create_task(projector.send_command("pow"))
+    await asyncio.sleep(0.01)
+    await projector.connection.close()
+    projector_simulation.leave_for_next_connection(b"ON#\r\n")
+    reconnecting = asyncio.create_task(projector.send_command("sour"))
+    await asyncio.sleep(0.1)
+
+    projector._connection_lock.release()
+
+    assert await asyncio.gather(waiting, reconnecting) == ["on", "hdmi"]

@@ -83,6 +83,8 @@ class BenQProjector(ABC):
     _listeners: list[Callable[[str, Any], Any]]
     _listener_commands: list[str]
     _interval: float | None = None
+    # Set when the connection opened, until what the projector still sent is discarded
+    _left_over_input = False
     # The values of the last poll, to forward only the values that changed
     _polled_values: dict[str, Any]
 
@@ -218,8 +220,23 @@ class BenQProjector(ABC):
                 logger.info("Connecting to %s", self.connection)
                 if await self.connection.open():
                     logger.debug("Connected to %s", self.connection)
+                    self._left_over_input = True
 
         return self.connected()
+
+    async def _discard_left_over_input(self) -> None:
+        """Discard what the projector still sent after a previous connection closed.
+
+        A serial to network bridge passes it on to the next connection, a moment after that
+        opened. Reads until nothing arrives for the read timeout, for at most a second. Called
+        with the connection lock, so no command reads at the same time.
+        """
+        if not self._left_over_input:
+            return
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and await self.connection.read(100):
+            pass
+        self._left_over_input = False
 
     async def connect(self, interval: float | None = None) -> bool:
         """Connect to the BenQ projector."""
@@ -228,6 +245,10 @@ class BenQProjector(ABC):
         try:
             if not await self._connect():
                 return False
+            async with self._connection_lock:
+                if not self.connected():
+                    return False
+                await self._discard_left_over_input()
         except BenQConnectionError:
             logger.exception("Problem communicating with %s", self.unique_id)
             return False
@@ -510,6 +531,7 @@ class BenQProjector(ABC):
             raise BenQTooBusyError(command) from ex
 
         try:
+            await self._discard_left_over_input()
             await self._send_raw_command(command.raw_command)
 
             raw_response = await self._read_raw_response(command)
@@ -581,8 +603,11 @@ class BenQProjector(ABC):
         logger.warning("Prompt not detected")
         return False
 
-    async def _read_line(self) -> str:
-        """Read one line, up to END_OF_LINE, without whitespace around it."""
+    async def _read_line(self, deadline: float | None = None) -> str:
+        """Read one line, up to END_OF_LINE, without whitespace around it.
+
+        Times out when no data arrives for the response timeout, or after the deadline.
+        """
         response = b""
         last_response = time.monotonic()
         while True:
@@ -597,7 +622,10 @@ class BenQProjector(ABC):
                     return text
                 last_response = time.monotonic()
 
-            if time.monotonic() - last_response > _RESPONSE_TIMEOUT:
+            now = time.monotonic()
+            if now - last_response > _RESPONSE_TIMEOUT or (
+                deadline is not None and now > deadline
+            ):
                 logger.warning("Timeout while waiting for response")
                 self._has_to_wait_for_prompt = True
                 raise BenQResponseTimeoutError
@@ -606,11 +634,18 @@ class BenQProjector(ABC):
             await asyncio.sleep(0.05)
 
     async def _read_raw_response(self, command: BenQRawCommand) -> str:
+        # Lines of other commands are skipped only until this deadline
+        deadline = time.monotonic() + _RESPONSE_TIMEOUT
+        skipped = False
         response = None
         empty_line_count = 0
         echo_received = None
         previous_response = None
         while True:
+            if skipped and time.monotonic() > deadline:
+                logger.warning("Timeout while waiting for response")
+                self._has_to_wait_for_prompt = True
+                raise BenQResponseTimeoutError
             if empty_line_count > 5:
                 if self._init:
                     logger.error("More than 5 empty responses, is your cable right?")
@@ -623,7 +658,9 @@ class BenQProjector(ABC):
                     response = previous_response
                 else:
                     raise BenQEmptyResponseError(command)
-            elif (response := await self._read_line()) == "":
+            elif (
+                response := await self._read_line(deadline if skipped else None)
+            ) == "":
                 logger.debug("Empty line")
                 # Empty line
                 empty_line_count += 1
@@ -642,6 +679,17 @@ class BenQProjector(ABC):
             if without_prompt == "":
                 logger.debug("Response is command prompt >")
                 self._has_to_wait_for_prompt = True
+                continue
+
+            if (
+                command.command is not None
+                and (matches := RESPONSE_RE_STRICT.match(without_prompt))
+                and matches.group(1).lower() != command.command
+            ):
+                # The response or echo of another command, sent after that command was
+                # cut off
+                logger.debug("Response of another command: %s", response)
+                skipped = True
                 continue
 
             if (
@@ -792,6 +840,7 @@ class BenQProjector(ABC):
         raw_response = None
 
         try:
+            await self._discard_left_over_input()
             await self._send_raw_command(command.raw_command)
 
             # Read and log the response
